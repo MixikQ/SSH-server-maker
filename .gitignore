@@ -1,0 +1,3 @@
+/backend/vms/*
+/backend/__pycache__
+instances.db
