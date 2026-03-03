@@ -1,5 +1,4 @@
 import sqlite3
-import json
 from datetime import datetime
 from config import DB_PATH
 
@@ -92,6 +91,13 @@ def update_instance_status(instance_id, status, pid=None):
         c.execute('UPDATE instances SET status = ?, pid = ? WHERE id = ?', (status, pid, instance_id))
     else:
         c.execute('UPDATE instances SET status = ? WHERE id = ?', (status, instance_id))
+    conn.commit()
+    conn.close()
+
+def update_instance_port(instance_id, port):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('UPDATE instances SET port = ? WHERE id = ?', (port, instance_id))
     conn.commit()
     conn.close()
 
