@@ -1,3 +1,5 @@
 /backend/vms/*
 /backend/__pycache__
 instances.db
+/frontend/venv/
+/frontend/__pycache__
