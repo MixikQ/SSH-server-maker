@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, validator
-from typing import Optional, Literal
+from typing import Optional, Literal, Dict
 from datetime import datetime
 
 OSType = Literal["alpine", "ubuntu", "debian", "cirros"]
@@ -24,6 +24,14 @@ class VMCreateRequest(BaseModel):
         return v
 
 
+class DockerCreateRequest(BaseModel):
+    name: Optional[str] = None
+    image: str = Field(default="nginx:latest")
+    ports: Dict[str, int] = Field(default={"80": 8080})
+    env_vars: Optional[Dict[str, str]] = None
+    volumes: Optional[Dict[str, str]] = None
+
+
 class VMResponse(BaseModel):
     id: int
     name: str
@@ -39,6 +47,20 @@ class VMResponse(BaseModel):
     ssh_password: Optional[str] = None
 
 
+class DockerResponse(BaseModel):
+    id: int
+    name: str
+    type: str = "docker"
+    status: str
+    created_at: datetime
+    image: str
+    ports: Dict[str, int]
+    container_id: Optional[str] = None
+    
+    class Config:
+        from_attributes = True
+
+
 class VMStopRequest(BaseModel):
     id: int
 
@@ -52,4 +74,20 @@ class VMRestartRequest(BaseModel):
 
 
 class VMDeleteRequest(BaseModel):
+    id: int
+
+
+class DockerStopRequest(BaseModel):
+    id: int
+
+
+class DockerStartRequest(BaseModel):
+    id: int
+
+
+class DockerRestartRequest(BaseModel):
+    id: int
+
+
+class DockerDeleteRequest(BaseModel):
     id: int

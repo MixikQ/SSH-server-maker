@@ -10,7 +10,7 @@ QEMU_IMG_CMD = "qemu-img"
 
 AVAILABLE_OS = {
     "alpine": {
-        "image": "alpine.qcow2",
+        "image": "alpine-master.qcow2",
         "size_gb": 10,
         "description": "Alpine Linux (10 ГБ)",
         "ssh_user": "root",
@@ -18,11 +18,11 @@ AVAILABLE_OS = {
         "url": "-"
     },
     "cirros": {
-        "image": "cirros-old.qcow2",
+        "image": "cirros-master.qcow2",
         "size_gb": 1,
-        "description": "CirrOS 0.5.2 (тестовая, 1 ГБ)",
+        "description": "CirrOS 0.5.2 (1 ГБ)",
         "ssh_user": "cirros",
-        "ssh_password": "cubswin:)",
+        "ssh_password": "gocubsgo",
         "url": "-"
     }
 }

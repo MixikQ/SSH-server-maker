@@ -1,5 +1,5 @@
 import sqlite3
-import socket
+import json
 from datetime import datetime
 from config import DB_PATH
 
@@ -14,27 +14,36 @@ def init_db():
             type TEXT,
             status TEXT,
             created_at TIMESTAMP,
-            port INTEGER UNIQUE,
+            port INTEGER,
             image_path TEXT,
             pid INTEGER,
             os TEXT,
             cpu INTEGER,
             ram INTEGER,
-            disk INTEGER
+            disk INTEGER,
+            container_id TEXT,
+            docker_image TEXT,
+            docker_ports TEXT,
+            docker_env TEXT
         )
     ''')
     conn.commit()
     conn.close()
 
 
-def add_instance(name, type, status, port, image_path, pid, os, cpu, ram, disk):
+def add_instance(name, type, status, port=None, image_path=None, pid=None, 
+                 os=None, cpu=None, ram=None, disk=None,
+                 container_id=None, docker_image=None, docker_ports=None, docker_env=None):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     created_at = datetime.now()
     c.execute('''
-        INSERT INTO instances (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk))
+        INSERT INTO instances (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk,
+                               container_id, docker_image, docker_ports, docker_env)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk,
+          container_id, docker_image, json.dumps(docker_ports) if docker_ports else None,
+          json.dumps(docker_env) if docker_env else None))
     conn.commit()
     instance_id = c.lastrowid
     conn.close()
@@ -57,10 +66,14 @@ def get_instance(instance_id):
             "port": row[5],
             "image_path": row[6],
             "pid": row[7],
-            "os": row[8],
-            "cpu": row[9],
-            "ram": row[10],
-            "disk": row[11]
+            "os": row[8] or "",
+            "cpu": row[9] or 0,
+            "ram": row[10] or 0,
+            "disk": row[11] or 0,
+            "container_id": row[12],
+            "image": row[13],
+            "ports": json.loads(row[14]) if row[14] else {},
+            "docker_env": json.loads(row[15]) if row[15] else {}
         }
     return None
 
@@ -82,10 +95,14 @@ def get_all_instances():
             "port": row[5],
             "image_path": row[6],
             "pid": row[7],
-            "os": row[8],
-            "cpu": row[9],
-            "ram": row[10],
-            "disk": row[11]
+            "os": row[8] or "",
+            "cpu": row[9] or 0,
+            "ram": row[10] or 0,
+            "disk": row[11] or 0,
+            "container_id": row[12],
+            "image": row[13],
+            "ports": json.loads(row[14]) if row[14] else {},
+            "docker_env": json.loads(row[15]) if row[15] else {}
         })
     return instances
 
@@ -109,6 +126,14 @@ def update_instance_port(instance_id, port):
     conn.close()
 
 
+def update_instance_container_id(instance_id, container_id):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('UPDATE instances SET container_id = ? WHERE id = ?', (container_id, instance_id))
+    conn.commit()
+    conn.close()
+
+
 def delete_instance(instance_id):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -118,6 +143,7 @@ def delete_instance(instance_id):
 
 
 def get_free_port():
+    import socket
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute('SELECT port FROM instances WHERE port IS NOT NULL')
@@ -126,33 +152,20 @@ def get_free_port():
     from config import SSH_PORT_RANGE
     for port in range(SSH_PORT_RANGE[0], SSH_PORT_RANGE[1]+1):
         if port not in used:
-            return port
+            # Проверить что порт действительно свободен
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1)
+            result = sock.connect_ex(('127.0.0.1', port))
+            sock.close()
+            if result != 0:
+                return port
     raise RuntimeError("Нет свободных портов")
 
 
 def check_and_update_vm_status(instance_id):
-    import qemu_manager
-
     instance = get_instance(instance_id)
     if not instance or instance['status'] != 'starting':
         return instance
 
-    ga_status = qemu_manager.get_vm_status_via_guest_agent(instance['name'])
-    if ga_status and ga_status.get('online'):
-        update_instance_status(instance_id, 'running')
-        return get_instance(instance_id)
-
-    port = instance.get('port')
-    if port:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2)
-            result = sock.connect_ex(('127.0.0.1', port))
-            sock.close()
-            if result == 0:
-                update_instance_status(instance_id, 'running')
-                instance = get_instance(instance_id)
-        except socket.error:
-            pass
-
-    return instance
+    update_instance_status(instance_id, 'running')
+    return get_instance(instance_id)

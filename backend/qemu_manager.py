@@ -2,8 +2,6 @@ import os
 import subprocess
 import time
 import signal
-import socket
-import json
 from config import VMS_DIR, QEMU_CMD, QEMU_IMG_CMD, AVAILABLE_OS
 
 
@@ -11,10 +9,6 @@ def get_base_image_path(os_name):
     if os_name not in AVAILABLE_OS:
         raise ValueError(f"Неподдерживаемая ОС: {os_name}")
     return os.path.join(VMS_DIR, AVAILABLE_OS[os_name]["image"])
-
-
-def get_guest_agent_socket_path(name):
-    return os.path.join(VMS_DIR, f"{name}.ga.sock")
 
 
 def is_process_running(pid):
@@ -29,79 +23,6 @@ def is_process_running(pid):
         return True
     except OSError:
         return False
-
-
-def get_vm_status_via_guest_agent(name, timeout=5):
-    socket_path = get_guest_agent_socket_path(name)
-    if not os.path.exists(socket_path):
-        return None
-
-    try:
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        client.settimeout(timeout)
-        client.connect(socket_path)
-
-        request = {
-            "execute": "guest-info",
-            "arguments": {}
-        }
-        client.sendall((json.dumps(request) + "\n").encode())
-
-        response = b""
-        while b"\n" not in response:
-            chunk = client.recv(4096)
-            if not chunk:
-                break
-            response += chunk
-
-        client.close()
-
-        if response:
-            data = json.loads(response.decode())
-            if "return" in data:
-                return {
-                    "online": True,
-                    "version": data["return"].get("version", "unknown"),
-                    "os": data["return"].get("os", {}).get("name", "unknown") if isinstance(data["return"].get("os"), dict) else "unknown"
-                }
-    except Exception:
-        pass
-
-    return None
-
-
-def wait_for_guest_agent(name, timeout=120, interval=2):
-    socket_path = get_guest_agent_socket_path(name)
-    start_time = time.time()
-
-    while time.time() - start_time < timeout:
-        if os.path.exists(socket_path):
-            try:
-                result = get_vm_status_via_guest_agent(name, timeout=2)
-                if result and result.get("online"):
-                    return True
-            except Exception:
-                pass
-        time.sleep(interval)
-
-    return False
-
-
-def wait_for_ssh(port, timeout=60, interval=2):
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(interval)
-            result = sock.connect_ex(('127.0.0.1', port))
-            sock.close()
-            if result == 0:
-                time.sleep(2)
-                return True
-        except socket.error:
-            pass
-        time.sleep(interval)
-    return False
 
 
 def get_pid_file_path(name):
@@ -154,17 +75,14 @@ def create_vm_image(name, os_name, size_gb):
     return image_path
 
 
-def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False, wait_ssh=False, use_guest_agent=False):
+def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False):
     pid_file = get_pid_file_path(name)
-    guest_agent_socket = get_guest_agent_socket_path(name)
 
     if os.path.exists(pid_file):
         try:
             with open(pid_file) as f:
                 pid = int(f.read().strip())
             if is_process_running(pid):
-                if wait_ssh:
-                    wait_for_ssh(ssh_port)
                 return pid
             else:
                 os.remove(pid_file)
@@ -188,12 +106,6 @@ def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False, wait_ssh=
             "-device", "virtio-net-pci,netdev=net0",
             "-pidfile", pid_file
         ]
-        if use_guest_agent:
-            cmd.extend([
-                "-chardev", f"socket,path={guest_agent_socket},server=on,wait=off,id=ga0",
-                "-device", "virtio-serial",
-                "-device", "virtserialport,chardev=ga0,name=org.qemu.guest_agent.0"
-            ])
         result = subprocess.run(
             cmd,
             cwd=VMS_DIR,
@@ -205,8 +117,6 @@ def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False, wait_ssh=
         time.sleep(1)
         if not is_process_running(pid):
             raise RuntimeError("VM запустилась, но сразу завершилась")
-        if wait_ssh:
-            wait_for_ssh(ssh_port)
         return pid
     else:
         cmd = [
@@ -220,13 +130,6 @@ def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False, wait_ssh=
             "-device", "virtio-net-pci,netdev=net0",
             "-pidfile", pid_file
         ]
-
-        if use_guest_agent:
-            cmd.extend([
-                "-chardev", f"socket,path={guest_agent_socket},server=on,wait=off,id=ga0",
-                "-device", "virtio-serial",
-                "-device", "virtserialport,chardev=ga0,name=org.qemu.guest_agent.0"
-            ])
 
         qemu_env = os.environ.copy()
         qemu_env.setdefault("DISPLAY", ":0")
@@ -247,11 +150,6 @@ def launch_vm(name, image_path, cpu, ram_mb, ssh_port, debug_ui=False, wait_ssh=
             if os.path.exists(pid_file):
                 with open(pid_file) as f:
                     pid = int(f.read().strip())
-
-                if wait_ssh:
-                    if not wait_for_ssh(ssh_port):
-                        raise RuntimeError(f"VM запущена, но SSH не доступен на порту {ssh_port}")
-
                 return pid
             time.sleep(0.5)
 

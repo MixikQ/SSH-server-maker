@@ -1,18 +1,26 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 import uvicorn
 from datetime import datetime
 import os
 import time
+import shutil
+import socket
 
 from models import (
     VMCreateRequest, VMResponse,
-    VMStopRequest, VMStartRequest, VMRestartRequest, VMDeleteRequest
+    VMStopRequest, VMStartRequest, VMRestartRequest, VMDeleteRequest,
+    DockerCreateRequest, DockerResponse,
+    DockerStopRequest, DockerStartRequest, DockerRestartRequest, DockerDeleteRequest
 )
 import database
 import qemu_manager
+import docker_manager
 from config import VMS_DIR, AVAILABLE_OS, check_images
 
-app = FastAPI(title="VM Manager API with Multi-OS Support")
+CONTAINERS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "containers")
+os.makedirs(CONTAINERS_DIR, exist_ok=True)
+
+app = FastAPI(title="VM and Docker Manager API")
 
 os.makedirs(VMS_DIR, exist_ok=True)
 database.init_db()
@@ -36,6 +44,14 @@ def list_available_os():
             "image_file": os_info["image"]
         })
     return result
+
+
+@app.get("/docker-images")
+def list_docker_images():
+    return [
+        {"name": "nginx:latest", "description": "Nginx web server", "default_port": 80},
+        {"name": "ubuntu:latest", "description": "Ubuntu Linux", "default_port": None},
+    ]
 
 
 @app.post("/create", response_model=VMResponse)
@@ -67,7 +83,7 @@ def create_vm(request: VMCreateRequest):
         raise HTTPException(status_code=500, detail=f"Ошибка создания образа: {e}")
 
     try:
-        pid = qemu_manager.launch_vm(name, image_path, request.cpu, request.ram, port, debug_ui=False, wait_ssh=False)
+        pid = qemu_manager.launch_vm(name, image_path, request.cpu, request.ram, port, debug_ui=False)
     except Exception as e:
         if os.path.exists(image_path):
             qemu_manager.delete_vm(name, image_path)
@@ -96,6 +112,97 @@ def create_vm(request: VMCreateRequest):
     return response
 
 
+@app.post("/docker/create", response_model=DockerResponse)
+def create_docker(request: DockerCreateRequest):
+    if not docker_manager.is_docker_installed():
+        raise HTTPException(status_code=503, detail="Docker не установлен")
+
+    if not docker_manager.is_docker_running():
+        raise HTTPException(status_code=503, detail="Docker не запущен")
+
+    name = request.name
+    if not name:
+        import uuid
+        name = f"container-{uuid.uuid4().hex[:8]}"
+
+    # Проверяем существование контейнера в Docker
+    if docker_manager.get_container_id(name):
+        raise HTTPException(status_code=400, detail="Контейнер с таким именем уже существует")
+
+    # Проверяем в базе данных
+    existing = database.get_all_instances()
+    if any(inst['name'] == name for inst in existing):
+        raise HTTPException(status_code=400, detail="Контейнер с таким именем уже существует")
+
+    try:
+        docker_manager.pull_image(request.image)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    # Авто-выбор свободного порта если не указан или занят
+    ports = request.ports or {}
+    if not ports:
+        # Если порты не указаны, используем стандартный для образа
+        container_port = 80
+        if "ubuntu" in request.image:
+            container_port = 22
+        
+        # Ищем свободный порт начиная с 81 (80 часто занят системными службами)
+        host_port = docker_manager.get_free_port(start=81, end=9000)
+        ports = {container_port: host_port}
+    else:
+        # Проверяем и при необходимости заменяем занятые порты хоста
+        # Формат request.ports: {container_port: host_port}
+        new_ports = {}
+        for container_port, host_port in ports.items():
+            # Проверяем свободен ли порт на хосте
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(1)
+            result = sock.connect_ex(('127.0.0.1', int(host_port)))
+            sock.close()
+            
+            if result == 0:  # Порт занят, находим свободный
+                free_port = docker_manager.get_free_port(start=81, end=9000)
+                new_ports[container_port] = free_port
+            else:
+                new_ports[container_port] = host_port
+        ports = new_ports
+
+    # Для Ubuntu добавляем команду чтобы контейнер не завершался
+    env_vars = request.env_vars or {}
+    if "ubuntu" in request.image:
+        # Ubuntu образ не имеет команды по умолчанию - добавляем sleep
+        cmd_with_sleep = ["sleep", "infinity"]
+    else:
+        cmd_with_sleep = None
+
+    try:
+        docker_manager.create_container(name, request.image, ports, request.env_vars, request.volumes, cmd_with_sleep)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    try:
+        docker_manager.start_container(name)
+    except Exception as e:
+        docker_manager.delete_container(name, force=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+    container_id = docker_manager.get_container_id(name)
+
+    instance_id = database.add_instance(
+        name=name,
+        type="docker",
+        status="running",
+        container_id=container_id,
+        docker_image=request.image,
+        docker_ports=ports,
+        docker_env=request.env_vars
+    )
+
+    instance = database.get_instance(instance_id)
+    return DockerResponse(**instance)
+
+
 @app.post("/start")
 def start_vm(request: VMStartRequest):
     instance = database.get_instance(request.id)
@@ -121,8 +228,7 @@ def start_vm(request: VMStartRequest):
             instance['image_path'],
             instance['cpu'],
             instance['ram'],
-            new_port,
-            wait_ssh=False
+            new_port
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка запуска VM: {e}")
@@ -135,6 +241,33 @@ def start_vm(request: VMStartRequest):
         "id": request.id,
         "port": new_port,
         "message": f"VM запущена, SSH порт {new_port}"
+    }
+
+
+@app.post("/docker/start")
+def start_docker(request: DockerStartRequest):
+    instance = database.get_instance(request.id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Инстанс не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Данный эндпоинт только для Docker")
+
+    if instance['status'] == 'running':
+        raise HTTPException(status_code=400, detail="Контейнер уже запущен")
+
+    try:
+        docker_manager.start_container(instance['name'])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    container_id = docker_manager.get_container_id(instance['name'])
+    database.update_instance_status(request.id, "running")
+    database.update_instance_container_id(request.id, container_id)
+
+    return {
+        "status": "started",
+        "id": request.id,
+        "message": "Контейнер запущен"
     }
 
 
@@ -165,8 +298,7 @@ def restart_vm(request: VMRestartRequest):
             instance['image_path'],
             instance['cpu'],
             instance['ram'],
-            new_port,
-            wait_ssh=False
+            new_port
         )
     except Exception as e:
         database.update_instance_status(request.id, "error", pid=None)
@@ -180,6 +312,32 @@ def restart_vm(request: VMRestartRequest):
         "id": request.id,
         "port": new_port,
         "message": f"VM перезапущена, SSH порт {new_port}"
+    }
+
+
+@app.post("/docker/restart")
+def restart_docker(request: DockerRestartRequest):
+    instance = database.get_instance(request.id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Инстанс не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Данный эндпоинт только для Docker")
+
+    try:
+        docker_manager.stop_container(instance['name'], timeout=5)
+        time.sleep(1)
+        docker_manager.start_container(instance['name'])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    container_id = docker_manager.get_container_id(instance['name'])
+    database.update_instance_status(request.id, "running")
+    database.update_instance_container_id(request.id, container_id)
+
+    return {
+        "status": "restarted",
+        "id": request.id,
+        "message": "Контейнер перезапущен"
     }
 
 
@@ -200,6 +358,27 @@ def stop_vm(request: VMStopRequest):
         raise HTTPException(status_code=500, detail=f"Ошибка остановки: {e}")
 
     database.update_instance_status(request.id, "stopped", pid=None)
+
+    return {"status": "stopped", "id": request.id}
+
+
+@app.post("/docker/stop")
+def stop_docker(request: DockerStopRequest):
+    instance = database.get_instance(request.id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Инстанс не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Данный эндпоинт только для Docker")
+
+    if instance['status'] != 'running':
+        raise HTTPException(status_code=400, detail="Контейнер не запущен")
+
+    try:
+        docker_manager.stop_container(instance['name'])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    database.update_instance_status(request.id, "stopped")
 
     return {"status": "stopped", "id": request.id}
 
@@ -228,12 +407,43 @@ def delete_vm(request: VMDeleteRequest):
     return {"status": "deleted", "id": request.id}
 
 
+@app.post("/docker/delete")
+def delete_docker(request: DockerDeleteRequest):
+    instance = database.get_instance(request.id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Инстанс не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Данный эндпоинт только для Docker")
+
+    # Удаляем загруженные файлы контейнера
+    container_files_dir = os.path.join(CONTAINERS_DIR, instance['name'])
+    if os.path.exists(container_files_dir):
+        try:
+            import shutil
+            shutil.rmtree(container_files_dir)
+        except Exception:
+            pass
+
+    try:
+        docker_manager.delete_container(instance['name'], force=True)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    database.delete_instance(request.id)
+
+    return {"status": "deleted", "id": request.id}
+
+
 @app.get("/list", response_model=list[VMResponse])
 def list_vms():
+    """Возвращает список только VM (не контейнеры)"""
     instances = database.get_all_instances()
     result = []
     for inst in instances:
-        if inst['type'] == 'vm' and inst['status'] == 'starting':
+        if inst['type'] != 'vm':
+            continue  # Пропускаем контейнеры
+        
+        if inst['status'] == 'starting':
             inst = database.check_and_update_vm_status(inst['id'])
 
         vm = VMResponse(**inst)
@@ -241,6 +451,21 @@ def list_vms():
             vm.ssh_user = AVAILABLE_OS[inst['os']]["ssh_user"]
             vm.ssh_password = AVAILABLE_OS[inst['os']]["ssh_password"]
         result.append(vm)
+    return result
+
+
+@app.get("/docker/list", response_model=list[DockerResponse])
+def list_docker():
+    instances = database.get_all_instances()
+    result = []
+    for inst in instances:
+        if inst['type'] == 'docker':
+            container_info = docker_manager.get_container_info(inst['name'])
+            if container_info:
+                inst['status'] = 'running' if container_info['running'] else 'stopped'
+                database.update_instance_status(inst['id'], inst['status'])
+            
+            result.append(DockerResponse(**inst))
     return result
 
 
@@ -278,22 +503,62 @@ def get_vm_status(vm_id: int):
     }
 
 
-@app.get("/vm/{vm_id}/guest-agent")
-def get_guest_agent_status(vm_id: int):
-    instance = database.get_instance(vm_id)
+@app.post("/docker/{container_id}/upload")
+def upload_files(container_id: int, files: list[UploadFile] = File(...)):
+    """Загрузка файлов в арендованный контейнер"""
+    instance = database.get_instance(container_id)
     if not instance:
-        raise HTTPException(status_code=404, detail="VM не найдена")
+        raise HTTPException(status_code=404, detail="Контейнер не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Не Docker контейнер")
 
-    ga_status = qemu_manager.get_vm_status_via_guest_agent(instance['name'])
+    container_name = instance['name']
+    upload_dir = os.path.join(CONTAINERS_DIR, container_name)
+    os.makedirs(upload_dir, exist_ok=True)
 
-    if ga_status:
-        return {
-            "id": instance['id'],
-            "name": instance['name'],
-            "guest_agent": ga_status
-        }
+    uploaded_files = []
+    for file in files:
+        file_path = os.path.join(upload_dir, file.filename)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        uploaded_files.append(file.filename)
+        
+        # Копируем файл в контейнер (для nginx - в /usr/share/nginx/html/)
+        docker_manager.copy_files_to_container(
+            container_name,
+            file_path,
+            f"/usr/share/nginx/html/{file.filename}"
+        )
 
-    raise HTTPException(status_code=404, detail="Guest Agent не доступен")
+    return {
+        "status": "uploaded",
+        "container": container_name,
+        "files": uploaded_files,
+        "path": upload_dir
+    }
+
+
+@app.get("/docker/{container_id}/files")
+def list_files(container_id: int):
+    """Список загруженных файлов в контейнере"""
+    instance = database.get_instance(container_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Контейнер не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Не Docker контейнер")
+
+    container_name = instance['name']
+    upload_dir = os.path.join(CONTAINERS_DIR, container_name)
+    
+    if not os.path.exists(upload_dir):
+        return {"files": []}
+    
+    files = os.listdir(upload_dir)
+    return {
+        "container": container_name,
+        "path": upload_dir,
+        "files": files
+    }
 
 
 if __name__ == "__main__":
