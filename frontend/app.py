@@ -208,6 +208,9 @@ with tabs[1]:
             selected_image = image_options[selected_image_label]
             
             default_port = next((img['default_port'] for img in st.session_state.docker_images if img['name'] == selected_image), 80)
+            # Для Ubuntu используем порт 22
+            if "ubuntu" in selected_image:
+                default_port = 22
             
         with col2:
             host_port = st.number_input("Порт хоста", min_value=1024, max_value=65535, value=8080, key="docker_port")

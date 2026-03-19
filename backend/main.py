@@ -50,7 +50,7 @@ def list_available_os():
 def list_docker_images():
     return [
         {"name": "nginx:latest", "description": "Nginx web server", "default_port": 80},
-        {"name": "ubuntu:latest", "description": "Ubuntu Linux", "default_port": None},
+        {"name": "ubuntu:latest", "description": "Ubuntu Linux (с SSH)", "default_port": 22},
     ]
 
 
@@ -139,48 +139,58 @@ def create_docker(request: DockerCreateRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    # Авто-выбор свободного порта если не указан или занят
-    ports = request.ports or {}
-    if not ports:
-        # Если порты не указаны, используем стандартный для образа
-        container_port = 80
-        if "ubuntu" in request.image:
-            container_port = 22
-        
-        # Ищем свободный порт начиная с 81 (80 часто занят системными службами)
-        host_port = docker_manager.get_free_port(start=81, end=9000)
-        ports = {container_port: host_port}
-    else:
-        # Проверяем и при необходимости заменяем занятые порты хоста
-        # Формат request.ports: {container_port: host_port}
-        new_ports = {}
-        for container_port, host_port in ports.items():
-            # Проверяем свободен ли порт на хосте
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(1)
-            result = sock.connect_ex(('127.0.0.1', int(host_port)))
-            sock.close()
-            
-            if result == 0:  # Порт занят, находим свободный
-                free_port = docker_manager.get_free_port(start=81, end=9000)
-                new_ports[container_port] = free_port
-            else:
-                new_ports[container_port] = host_port
-        ports = new_ports
-
-    # Для Ubuntu добавляем команду чтобы контейнер не завершался
+    # Для Ubuntu используем образ с SSH
     env_vars = request.env_vars or {}
-    if "ubuntu" in request.image:
-        # Ubuntu образ не имеет команды по умолчанию - добавляем sleep
-        cmd_with_sleep = ["sleep", "infinity"]
+    is_ubuntu = "ubuntu" in request.image
+    
+    if is_ubuntu:
+        # Проверяем есть ли образ, если нет - собираем
+        import subprocess
+        result = subprocess.run(["docker", "images", "-q", "ubuntu-ssh:latest"], capture_output=True, text=True)
+        if not result.stdout.strip():
+            # Собираем образ из Dockerfile
+            dockerfile_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dockerfiles", "ubuntu-ssh.Dockerfile")
+            subprocess.run(["docker", "build", "-f", dockerfile_path, "-t", "ubuntu-ssh:latest", os.path.dirname(dockerfile_path)], capture_output=True)
+        image_to_use = "ubuntu-ssh:latest"
+
+        # Для Ubuntu всегда используем порт 22, игнорируем request.ports
+        host_port = docker_manager.get_free_port(start=2222, end=9000)
+        ports = {"22": host_port}
     else:
-        cmd_with_sleep = None
+        image_to_use = request.image
+
+        # Авто-выбор свободного порта если не указан или занят
+        ports = request.ports or {}
+        if not ports:
+            # Если порты не указаны, используем стандартный для образа
+            container_port = 80
+
+            # Ищем свободный порт начиная с 81 (80 часто занят системными службами)
+            host_port = docker_manager.get_free_port(start=81, end=9000)
+            ports = {str(container_port): host_port}
+        else:
+            # Проверяем и при необходимости заменяем занятые порты хоста
+            # Формат request.ports: {container_port: host_port}
+            new_ports = {}
+            for container_port, host_port in ports.items():
+                # Проверяем свободен ли порт на хосте
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(1)
+                result = sock.connect_ex(('127.0.0.1', int(host_port)))
+                sock.close()
+
+                if result == 0:  # Порт занят, находим свободный
+                    free_port = docker_manager.get_free_port(start=81, end=9000)
+                    new_ports[container_port] = free_port
+                else:
+                    new_ports[container_port] = host_port
+            ports = new_ports
 
     try:
-        docker_manager.create_container(name, request.image, ports, request.env_vars, request.volumes, cmd_with_sleep)
+        docker_manager.create_container(name, image_to_use, ports, request.env_vars, request.volumes)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
+    
     try:
         docker_manager.start_container(name)
     except Exception as e:
