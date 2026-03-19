@@ -11,17 +11,7 @@ class VMCreateRequest(BaseModel):
     cpu: int = Field(default=1, ge=1, le=8)
     ram: int = Field(default=512, ge=256, le=16384)
     disk: Optional[int] = Field(default=None)
-
-    @validator('disk', always=True)
-    def validate_disk(cls, v, values):
-        if 'os' in values:
-            from config import AVAILABLE_OS
-            min_disk = AVAILABLE_OS[values['os']]["size_gb"]
-            if v is None:
-                return min_disk
-            if v < min_disk:
-                raise ValueError(f"Для ОС {values['os']} минимальный размер диска {min_disk} ГБ")
-        return v
+    lifetime: Optional[int] = Field(default=None, ge=30, le=600, description="Время жизни в секундах (30-600)")
 
 
 class DockerCreateRequest(BaseModel):
@@ -30,6 +20,7 @@ class DockerCreateRequest(BaseModel):
     ports: Dict[str, int] = Field(default={"80": 8080})
     env_vars: Optional[Dict[str, str]] = None
     volumes: Optional[Dict[str, str]] = None
+    lifetime: Optional[int] = Field(default=None, ge=30, le=600, description="Время жизни в секундах (30-600)")
 
 
 class VMResponse(BaseModel):

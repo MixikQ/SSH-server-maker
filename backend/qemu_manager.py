@@ -192,7 +192,6 @@ def get_vm_metrics(name, pid):
         proc = psutil.Process(pid)
         uptime = time.time() - proc.create_time()
         
-        # CPU - первый вызов инициализирует, второй возвращает значение
         proc.cpu_percent(interval=None)
         time.sleep(0.2)
         cpu_percent = proc.cpu_percent(interval=None)

@@ -67,13 +67,14 @@ def fetch_containers():
     return False
 
 
-def create_vm(name, os_type, cpu, ram, disk):
+def create_vm(name, os_type, cpu, ram, disk, lifetime):
     payload = {
         "name": name if name else None,
         "os": os_type,
         "cpu": cpu,
         "ram": ram,
-        "disk": disk
+        "disk": disk,
+        "lifetime": lifetime
     }
     try:
         resp = requests.post(f"{API_BASE}/create", json=payload, timeout=10)
@@ -89,12 +90,13 @@ def create_vm(name, os_type, cpu, ram, disk):
     return False
 
 
-def create_container(name, image, ports, env_vars):
+def create_container(name, image, ports, env_vars, lifetime):
     payload = {
         "name": name if name else None,
         "image": image,
         "ports": ports,
-        "env_vars": env_vars if env_vars else None
+        "env_vars": env_vars if env_vars else None,
+        "lifetime": lifetime
     }
     try:
         resp = requests.post(f"{API_BASE}/docker/create", json=payload, timeout=30)
@@ -223,9 +225,12 @@ with tabs[0]:
             ram = st.number_input("RAM (МБ)", min_value=256, max_value=16384, value=512, step=256, key="vm_ram")
             disk = st.number_input("Диск (ГБ)", min_value=1, max_value=100, value=5, key="vm_disk")
 
+        lifetime_minutes = st.slider("⏱️ Время жизни (минуты)", min_value=1, max_value=10, value=5, step=1, key="vm_lifetime")
+        lifetime_seconds = lifetime_minutes * 60
+
         if st.button("🚀 Создать VM", type="primary", use_container_width=True, key="create_vm_btn"):
             with st.spinner("Создание VM..."):
-                if create_vm(name, selected_os, cpu, ram, disk):
+                if create_vm(name, selected_os, cpu, ram, disk, lifetime_seconds):
                     st.rerun()
 
 with tabs[1]:
@@ -240,20 +245,22 @@ with tabs[1]:
             image_options = {f"{img['name']} - {img['description']}": img['name'] for img in st.session_state.docker_images}
             selected_image_label = st.selectbox("Образ", options=list(image_options.keys()), key="docker_image")
             selected_image = image_options[selected_image_label]
-            
+
             default_port = next((img['default_port'] for img in st.session_state.docker_images if img['name'] == selected_image), 80)
-            # Для Ubuntu используем порт 22
             if "ubuntu" in selected_image:
                 default_port = 22
-            
+
         with col2:
             host_port = st.number_input("Порт хоста", min_value=1024, max_value=65535, value=8080, key="docker_port")
             container_port = st.number_input("Порт контейнера", min_value=1, max_value=65535, value=default_port if default_port else 80, key="docker_cport")
 
+        lifetime_minutes = st.slider("⏱️ Время жизни (минуты)", min_value=1, max_value=10, value=5, step=1, key="docker_lifetime")
+        lifetime_seconds = lifetime_minutes * 60
+
         if st.button("🐳 Создать контейнер", type="primary", use_container_width=True, key="create_docker_btn"):
             with st.spinner("Создание контейнера..."):
                 ports = {str(container_port): host_port}
-                if create_container(name, selected_image, ports, None):
+                if create_container(name, selected_image, ports, None, lifetime_seconds):
                     st.rerun()
 
 with tabs[2]:

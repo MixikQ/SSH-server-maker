@@ -24,26 +24,34 @@ def init_db():
             container_id TEXT,
             docker_image TEXT,
             docker_ports TEXT,
-            docker_env TEXT
+            docker_env TEXT,
+            lifetime INTEGER,
+            expires_at TIMESTAMP
         )
     ''')
     conn.commit()
     conn.close()
 
 
-def add_instance(name, type, status, port=None, image_path=None, pid=None, 
+def add_instance(name, type, status, port=None, image_path=None, pid=None,
                  os=None, cpu=None, ram=None, disk=None,
-                 container_id=None, docker_image=None, docker_ports=None, docker_env=None):
+                 container_id=None, docker_image=None, docker_ports=None, docker_env=None,
+                 lifetime=None):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     created_at = datetime.now()
+    expires_at = None
+    if lifetime:
+        from datetime import timedelta
+        expires_at = created_at + timedelta(seconds=lifetime)
+    
     c.execute('''
         INSERT INTO instances (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk,
-                               container_id, docker_image, docker_ports, docker_env)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               container_id, docker_image, docker_ports, docker_env, lifetime, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (name, type, status, created_at, port, image_path, pid, os, cpu, ram, disk,
           container_id, docker_image, json.dumps(docker_ports) if docker_ports else None,
-          json.dumps(docker_env) if docker_env else None))
+          json.dumps(docker_env) if docker_env else None, lifetime, expires_at))
     conn.commit()
     instance_id = c.lastrowid
     conn.close()
@@ -152,7 +160,6 @@ def get_free_port():
     from config import SSH_PORT_RANGE
     for port in range(SSH_PORT_RANGE[0], SSH_PORT_RANGE[1]+1):
         if port not in used:
-            # Проверить что порт действительно свободен
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(1)
             result = sock.connect_ex(('127.0.0.1', port))
@@ -169,3 +176,37 @@ def check_and_update_vm_status(instance_id):
 
     update_instance_status(instance_id, 'running')
     return get_instance(instance_id)
+
+
+def check_expired_instances():
+    """Проверяет и возвращает список истекших инстансов"""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''
+        SELECT id, name, type, container_id, pid, image_path 
+        FROM instances 
+        WHERE expires_at IS NOT NULL AND expires_at < datetime('now', 'localtime')
+    ''')
+    expired = c.fetchall()
+    conn.close()
+    
+    result = []
+    for row in expired:
+        result.append({
+            "id": row[0],
+            "name": row[1],
+            "type": row[2],
+            "container_id": row[3],
+            "pid": row[4],
+            "image_path": row[5]
+        })
+    return result
+
+
+def delete_expired_instance(instance_id):
+    """Удаляет истекший инстанс из базы"""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('DELETE FROM instances WHERE id = ?', (instance_id,))
+    conn.commit()
+    conn.close()

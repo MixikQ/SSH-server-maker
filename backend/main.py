@@ -5,6 +5,7 @@ import os
 import time
 import shutil
 import socket
+import threading
 
 from models import (
     VMCreateRequest, VMResponse,
@@ -99,7 +100,8 @@ def create_vm(request: VMCreateRequest):
         os=request.os,
         cpu=request.cpu,
         ram=request.ram,
-        disk=request.disk
+        disk=request.disk,
+        lifetime=request.lifetime
     )
 
     instance = database.get_instance(instance_id)
@@ -125,14 +127,11 @@ def create_docker(request: DockerCreateRequest):
         import uuid
         name = f"container-{uuid.uuid4().hex[:8]}"
     else:
-        # Добавляем уникальный суффикс к имени чтобы избежать переиспользования ID
         import uuid
         name = f"{name}-{uuid.uuid4().hex[:4]}"
 
-    # Удаляем старый контейнер с таким именем (если есть)
     docker_manager.delete_container(name, force=True)
 
-    # Проверяем в базе данных
     existing = database.get_all_instances()
     if any(inst['name'] == name for inst in existing):
         raise HTTPException(status_code=400, detail="Контейнер с таким именем уже существует")
@@ -142,47 +141,37 @@ def create_docker(request: DockerCreateRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-    # Для Ubuntu используем образ с SSH
     env_vars = request.env_vars or {}
     is_ubuntu = "ubuntu" in request.image
     
     if is_ubuntu:
-        # Проверяем есть ли образ, если нет - собираем
         import subprocess
         result = subprocess.run(["docker", "images", "-q", "ubuntu-ssh:latest"], capture_output=True, text=True)
         if not result.stdout.strip():
-            # Собираем образ из Dockerfile
             dockerfile_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dockerfiles", "ubuntu-ssh.Dockerfile")
             subprocess.run(["docker", "build", "-f", dockerfile_path, "-t", "ubuntu-ssh:latest", os.path.dirname(dockerfile_path)], capture_output=True)
         image_to_use = "ubuntu-ssh:latest"
 
-        # Для Ubuntu всегда используем порт 22, игнорируем request.ports
         host_port = docker_manager.get_free_port(start=2222, end=9000)
         ports = {"22": host_port}
     else:
         image_to_use = request.image
 
-        # Авто-выбор свободного порта если не указан или занят
         ports = request.ports or {}
         if not ports:
-            # Если порты не указаны, используем стандартный для образа
             container_port = 80
 
-            # Ищем свободный порт начиная с 81 (80 часто занят системными службами)
             host_port = docker_manager.get_free_port(start=81, end=9000)
             ports = {str(container_port): host_port}
         else:
-            # Проверяем и при необходимости заменяем занятые порты хоста
-            # Формат request.ports: {container_port: host_port}
             new_ports = {}
             for container_port, host_port in ports.items():
-                # Проверяем свободен ли порт на хосте
                 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.settimeout(1)
                 result = sock.connect_ex(('127.0.0.1', int(host_port)))
                 sock.close()
 
-                if result == 0:  # Порт занят, находим свободный
+                if result == 0:
                     free_port = docker_manager.get_free_port(start=81, end=9000)
                     new_ports[container_port] = free_port
                 else:
@@ -203,7 +192,8 @@ def create_docker(request: DockerCreateRequest):
         container_id=container_id,
         docker_image=request.image,
         docker_ports=ports,
-        docker_env=request.env_vars
+        docker_env=request.env_vars,
+        lifetime=request.lifetime
     )
 
     instance = database.get_instance(instance_id)
@@ -422,7 +412,6 @@ def delete_docker(request: DockerDeleteRequest):
     if instance['type'] != 'docker':
         raise HTTPException(status_code=400, detail="Данный эндпоинт только для Docker")
 
-    # Удаляем загруженные файлы контейнера
     container_files_dir = os.path.join(CONTAINERS_DIR, instance['name'])
     if os.path.exists(container_files_dir):
         try:
@@ -444,12 +433,22 @@ def delete_docker(request: DockerDeleteRequest):
 @app.get("/list", response_model=list[VMResponse])
 def list_vms():
     """Возвращает список только VM (не контейнеры)"""
+    expired = database.check_expired_instances()
+    for exp in expired:
+        if exp['type'] == 'vm':
+            qemu_manager.stop_vm(exp['name'], exp['pid'])
+            if exp['image_path']:
+                qemu_manager.delete_vm(exp['name'], exp['image_path'])
+        elif exp['type'] == 'docker':
+            docker_manager.delete_container(exp['name'], force=True)
+        database.delete_expired_instance(exp['id'])
+    
     instances = database.get_all_instances()
     result = []
     for inst in instances:
         if inst['type'] != 'vm':
-            continue  # Пропускаем контейнеры
-        
+            continue
+
         if inst['status'] == 'starting':
             inst = database.check_and_update_vm_status(inst['id'])
 
@@ -463,6 +462,24 @@ def list_vms():
 
 @app.get("/docker/list", response_model=list[DockerResponse])
 def list_docker():
+    expired = database.check_expired_instances()
+    for exp in expired:
+        if exp['type'] == 'vm':
+            qemu_manager.stop_vm(exp['name'], exp['pid'])
+            if exp['image_path']:
+                qemu_manager.delete_vm(exp['name'], exp['image_path'])
+        elif exp['type'] == 'docker':
+            container_files_dir = os.path.join(CONTAINERS_DIR, exp['name'])
+            if os.path.exists(container_files_dir):
+                try:
+                    import shutil
+                    shutil.rmtree(container_files_dir)
+                except Exception:
+                    pass
+            
+            docker_manager.delete_container(exp['name'], force=True)
+        database.delete_expired_instance(exp['id'])
+    
     instances = database.get_all_instances()
     result = []
     for inst in instances:
@@ -471,7 +488,7 @@ def list_docker():
             if container_info:
                 inst['status'] = 'running' if container_info['running'] else 'stopped'
                 database.update_instance_status(inst['id'], inst['status'])
-            
+
             result.append(DockerResponse(**inst))
     return result
 
@@ -568,7 +585,6 @@ def upload_files(container_id: int, files: list[UploadFile] = File(...)):
             shutil.copyfileobj(file.file, buffer)
         uploaded_files.append(file.filename)
         
-        # Копируем файл в контейнер (для nginx - в /usr/share/nginx/html/)
         docker_manager.copy_files_to_container(
             container_name,
             file_path,
@@ -606,5 +622,32 @@ def list_files(container_id: int):
     }
 
 
+def cleanup_expired_loop():
+    while True:
+        try:
+            time.sleep(30)
+            
+            expired = database.check_expired_instances()
+            for exp in expired:
+                if exp['type'] == 'vm':
+                    qemu_manager.stop_vm(exp['name'], exp['pid'])
+                    if exp['image_path']:
+                        qemu_manager.delete_vm(exp['name'], exp['image_path'])
+                elif exp['type'] == 'docker':
+                    container_files_dir = os.path.join(CONTAINERS_DIR, exp['name'])
+                    if os.path.exists(container_files_dir):
+                        try:
+                            shutil.rmtree(container_files_dir)
+                        except Exception:
+                            pass
+                    docker_manager.delete_container(exp['name'], force=True)
+                database.delete_expired_instance(exp['id'])
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
+    cleanup_thread = threading.Thread(target=cleanup_expired_loop, daemon=True)
+    cleanup_thread.start()
+    
     uvicorn.run(app, host="0.0.0.0", port=8000)
