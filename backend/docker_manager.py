@@ -66,13 +66,16 @@ def pull_image(image):
 
 
 def create_container(name, image, ports, env_vars=None, volumes=None, command=None):
-    """Создаёт контейнер
+    """Создаёт и запускает контейнер
 
     Args:
         ports: dict {container_port: host_port} например {80: 8080}
         command: команда для запуска в контейнере (список)
     """
-    cmd = [DOCKER_CMD, "create", "--name", name]
+    # Сначала удаляем контейнер с таким именем если он существует
+    subprocess.run([DOCKER_CMD, "rm", "-f", name], capture_output=True)
+    
+    cmd = [DOCKER_CMD, "run", "-d", "--name", name]
 
     # ports формат: {container_port: host_port}
     # Docker требует: -p host_port:container_port
@@ -145,17 +148,14 @@ def stop_container(name, timeout=10):
 
 
 def delete_container(name, force=False):
-    if is_container_running(name):
-        stop_container(name)
-    
-    cmd = [DOCKER_CMD, "rm"]
-    if force:
-        cmd.append("-f")
-    cmd.append(name)
-    
+    """Полностью удаляет контейнер (не просто останавливает)"""
+    cmd = [DOCKER_CMD, "rm", "-f", name]
     result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
+    
+    # Если контейнер не найден - считаем что он уже удалён
+    if result.returncode != 0 and "No such container" not in result.stderr:
         raise RuntimeError(f"Ошибка удаления контейнера: {result.stderr}")
+    
     return True
 
 
@@ -182,3 +182,68 @@ def copy_files_to_container(container_name, host_path, container_path):
     if result.returncode != 0:
         raise RuntimeError(f"Ошибка копирования файлов: {result.stderr}")
     return True
+
+
+def get_docker_metrics(container_name):
+    """Получает метрики Docker контейнера: uptime, CPU, RAM"""
+    try:
+        # Docker stats - получаем CPU и RAM
+        result = subprocess.run(
+            [DOCKER_CMD, "stats", "--no-stream", "--format", 
+             "{{.CPUPerc}}|{{.MemUsage}}", container_name],
+            capture_output=True, text=True, timeout=10
+        )
+        
+        if result.returncode == 0 and result.stdout.strip():
+            parts = result.stdout.strip().split("|")
+            cpu_percent = float(parts[0].replace("%", "").strip()) if len(parts) > 0 and parts[0] else 0
+            
+            mem_parts = parts[1].replace("(", "").replace(")", "").split("/") if len(parts) > 1 else ["0/0"]
+            ram_str = mem_parts[0].strip()
+            
+            # Парсим значение RAM
+            ram_value = float(''.join(c for c in ram_str if c.isdigit() or c == '.'))
+            ram_unit = ''.join(c for c in ram_str if c.isalpha())
+            
+            # Конвертируем в MB
+            if "GiB" in ram_unit or "GB" in ram_unit:
+                ram_mb = ram_value * 1024
+            elif "MiB" in ram_unit or "MB" in ram_unit:
+                ram_mb = ram_value
+            elif "KiB" in ram_unit or "KB" in ram_unit:
+                ram_mb = ram_value / 1024
+            else:
+                ram_mb = ram_value / (1024 * 1024)
+            
+            # Uptime - считаем с момента запуска контейнера
+            result = subprocess.run(
+                [DOCKER_CMD, "inspect", "-f", "{{.State.StartedAt}}", container_name],
+                capture_output=True, text=True
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                from datetime import datetime, timezone
+                started = result.stdout.strip().replace("Z", "+00:00")
+                try:
+                    start_time = datetime.fromisoformat(started)
+                    now = datetime.now(timezone.utc)
+                    uptime = int((now - start_time).total_seconds())
+                    if uptime < 0:
+                        uptime = 0
+                except Exception:
+                    uptime = 0
+            else:
+                uptime = 0
+            
+            return {
+                "uptime": uptime,
+                "cpu_percent": round(cpu_percent, 1),
+                "ram_mb": round(ram_mb, 1)
+            }
+    except Exception:
+        pass
+    
+    return {
+        "uptime": 0,
+        "cpu_percent": 0,
+        "ram_mb": 0
+    }

@@ -124,10 +124,13 @@ def create_docker(request: DockerCreateRequest):
     if not name:
         import uuid
         name = f"container-{uuid.uuid4().hex[:8]}"
+    else:
+        # Добавляем уникальный суффикс к имени чтобы избежать переиспользования ID
+        import uuid
+        name = f"{name}-{uuid.uuid4().hex[:4]}"
 
-    # Проверяем существование контейнера в Docker
-    if docker_manager.get_container_id(name):
-        raise HTTPException(status_code=400, detail="Контейнер с таким именем уже существует")
+    # Удаляем старый контейнер с таким именем (если есть)
+    docker_manager.delete_container(name, force=True)
 
     # Проверяем в базе данных
     existing = database.get_all_instances()
@@ -189,12 +192,6 @@ def create_docker(request: DockerCreateRequest):
     try:
         docker_manager.create_container(name, image_to_use, ports, request.env_vars, request.volumes)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    
-    try:
-        docker_manager.start_container(name)
-    except Exception as e:
-        docker_manager.delete_container(name, force=True)
         raise HTTPException(status_code=500, detail=str(e))
 
     container_id = docker_manager.get_container_id(name)
@@ -510,6 +507,44 @@ def get_vm_status(vm_id: int):
         "name": instance['name'],
         "status": instance['status'],
         "port": instance.get('port')
+    }
+
+
+@app.get("/vm/{vm_id}/metrics")
+def get_vm_metrics(vm_id: int):
+    """Получает метрики VM: uptime, CPU, RAM"""
+    instance = database.get_instance(vm_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="VM не найдена")
+    if instance['type'] != 'vm':
+        raise HTTPException(status_code=400, detail="Не VM")
+
+    metrics = qemu_manager.get_vm_metrics(instance['name'], instance.get('pid'))
+    
+    return {
+        "id": instance['id'],
+        "name": instance['name'],
+        "status": instance['status'],
+        "metrics": metrics or {}
+    }
+
+
+@app.get("/docker/{container_id}/metrics")
+def get_docker_metrics(container_id: int):
+    """Получает метрики Docker контейнера: uptime, CPU, RAM"""
+    instance = database.get_instance(container_id)
+    if not instance:
+        raise HTTPException(status_code=404, detail="Контейнер не найден")
+    if instance['type'] != 'docker':
+        raise HTTPException(status_code=400, detail="Не Docker контейнер")
+
+    metrics = docker_manager.get_docker_metrics(instance['name'])
+    
+    return {
+        "id": instance['id'],
+        "name": instance['name'],
+        "status": instance['status'],
+        "metrics": metrics or {}
     }
 
 

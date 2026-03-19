@@ -2,6 +2,7 @@ import os
 import subprocess
 import time
 import signal
+import psutil
 from config import VMS_DIR, QEMU_CMD, QEMU_IMG_CMD, AVAILABLE_OS
 
 
@@ -180,3 +181,57 @@ def delete_vm(name, image_path):
     cleanup_pid_file(name)
     if os.path.exists(image_path):
         os.remove(image_path)
+
+
+def get_vm_metrics(name, pid):
+    """Получает метрики VM: uptime, CPU, RAM"""
+    if not is_process_running(pid):
+        return None
+
+    try:
+        proc = psutil.Process(pid)
+        uptime = time.time() - proc.create_time()
+        
+        # CPU - первый вызов инициализирует, второй возвращает значение
+        proc.cpu_percent(interval=None)
+        time.sleep(0.2)
+        cpu_percent = proc.cpu_percent(interval=None)
+
+        mem_info = proc.memory_info()
+        ram_mb = mem_info.rss / (1024 * 1024)
+
+        return {
+            "uptime": int(uptime),
+            "cpu_percent": round(cpu_percent, 1),
+            "ram_mb": round(ram_mb, 1)
+        }
+    except Exception:
+        return {
+            "uptime": 0,
+            "cpu_percent": 0,
+            "ram_mb": 0
+        }
+
+
+def get_vm_disk_usage(image_path):
+    """Получает использование диска VM"""
+    if not os.path.exists(image_path):
+        return None
+    
+    try:
+        result = subprocess.run(
+            ["qemu-img", "info", "--output=json", image_path],
+            capture_output=True, text=True
+        )
+        if result.returncode == 0:
+            import json
+            info = json.loads(result.stdout)
+            disk_size = int(info.get("virtual-size", 0))
+            disk_used = int(info.get("disk-size", 0))
+            return {
+                "disk_gb": round(disk_size / (1024**3), 1),
+                "disk_used_gb": round(disk_used / (1024**3), 1)
+            }
+    except Exception:
+        pass
+    return None

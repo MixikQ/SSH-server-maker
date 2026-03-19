@@ -136,6 +136,40 @@ def perform_docker_action(endpoint, instance_id, action_name):
         st.error(f"Ошибка соединения: {e}")
 
 
+def get_vm_metrics(vm_id):
+    try:
+        resp = requests.get(f"{API_BASE}/vm/{vm_id}/metrics", timeout=5)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
+def get_docker_metrics(container_id):
+    try:
+        resp = requests.get(f"{API_BASE}/docker/{container_id}/metrics", timeout=5)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
+def format_uptime(seconds):
+    """Форматирует uptime в человекочитаемый вид"""
+    if not seconds or seconds < 0:
+        return "0s"
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+    if hours > 0:
+        return f"{hours}ч {minutes}м {secs}с"
+    elif minutes > 0:
+        return f"{minutes}м {secs}с"
+    return f"{secs}с"
+
+
 def upload_files(container_id, files):
     try:
         resp = requests.post(
@@ -286,10 +320,25 @@ with tabs[2]:
                 with c5:
                     if st.button("ℹ️", key=f"vm_info_{vm['id']}"):
                         st.session_state[f"show_vm_info_{vm['id']}"] = not st.session_state.get(f"show_vm_info_{vm['id']}", False)
+                    if st.button("📊", key=f"vm_metrics_{vm['id']}", help="Метрики"):
+                        st.session_state[f"show_vm_metrics_{vm['id']}"] = not st.session_state.get(f"show_vm_metrics_{vm['id']}", False)
 
                 if st.session_state.get(f"show_vm_info_{vm['id']}", False):
                     with st.expander("Детали", expanded=True):
                         st.json(vm)
+
+                if st.session_state.get(f"show_vm_metrics_{vm['id']}", False) and status == 'running':
+                    with st.expander("📊 Метрики", expanded=True):
+                        metrics_data = get_vm_metrics(vm['id'])
+                        if metrics_data and metrics_data.get('metrics'):
+                            m = metrics_data['metrics']
+
+                            mc1, mc2, mc3 = st.columns(3)
+                            mc1.metric("⏱️ Uptime", format_uptime(m.get('uptime', 0)))
+                            mc2.metric("💻 CPU", f"{m.get('cpu_percent', 0)}%")
+                            mc3.metric("🧠 RAM", f"{m.get('ram_mb', 0)} MB")
+                        else:
+                            st.caption("Метрики недоступны")
 
                 st.divider()
 
@@ -358,10 +407,25 @@ with tabs[3]:
                         st.session_state[f"show_docker_info_{container['id']}"] = not st.session_state.get(f"show_docker_info_{container['id']}", False)
                     if st.button("📁", key=f"docker_files_{container['id']}", help="Файлы"):
                         st.session_state[f"show_docker_files_{container['id']}"] = not st.session_state.get(f"show_docker_files_{container['id']}", False)
+                    if st.button("📊", key=f"docker_metrics_{container['id']}", help="Метрики"):
+                        st.session_state[f"show_docker_metrics_{container['id']}"] = not st.session_state.get(f"show_docker_metrics_{container['id']}", False)
 
                 if st.session_state.get(f"show_docker_info_{container['id']}", False):
                     with st.expander("Детали", expanded=True):
                         st.json(container)
+
+                if st.session_state.get(f"show_docker_metrics_{container['id']}", False) and status == 'running':
+                    with st.expander("📊 Метрики", expanded=True):
+                        metrics_data = get_docker_metrics(container['id'])
+                        if metrics_data and metrics_data.get('metrics'):
+                            m = metrics_data['metrics']
+
+                            mc1, mc2, mc3 = st.columns(3)
+                            mc1.metric("⏱️ Uptime", format_uptime(m.get('uptime', 0)))
+                            mc2.metric("💻 CPU", f"{m.get('cpu_percent', 0)}%")
+                            mc3.metric("🧠 RAM", f"{m.get('ram_mb', 0)} MB")
+                        else:
+                            st.caption("Метрики недоступны")
 
                 if st.session_state.get(f"show_docker_files_{container['id']}", False):
                     with st.expander("📁 Загрузка файлов", expanded=True):
